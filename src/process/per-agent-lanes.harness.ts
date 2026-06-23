@@ -2,10 +2,11 @@
 //
 // It drives the REAL command-queue.ts + global-admission.ts with modeled task
 // latency (a "model call" is a timer; no network, no LLM). The point is to
-// reproduce the exact acquisition order run.ts uses -- the session lane is HELD
-// while the foreground (per-agent) lane and the admission slot are acquired --
-// so the deadlock / cap / starvation behaviors are real, not artifacts of a
-// simplified promise graph.
+// reproduce the TOP-LEVEL acquisition order run.ts uses -- the session lane is
+// HELD while the foreground (per-agent) lane and the admission slot are
+// acquired -- so the deadlock / cap / starvation behaviors are real, not
+// artifacts of a simplified promise graph. (The nested subagent path is
+// modeled at the admission level only; see runChild's fidelity note.)
 //
 // Three configs are compared throughout:
 //   TODAY  -- single `main` lane, no admission (current behavior)
@@ -91,10 +92,22 @@ export type Metrics = {
   waitsMs: number[];
   /** Per-turn wait tagged by class (e.g. "light" vs "heavy") for grouped p95. */
   records: Array<{ tag: string; waitMs: number }>;
+  /** Live count of running top-level work bodies, keyed by tag (default: agent id). */
+  activeByTag: Record<string, number>;
+  /** Max observed concurrent top-level work bodies per tag -- proves per-agent bounding. */
+  peakByTag: Record<string, number>;
 };
 
 export function createMetrics(): Metrics {
-  return { topLevelActive: 0, peakTopLevel: 0, completed: 0, waitsMs: [], records: [] };
+  return {
+    topLevelActive: 0,
+    peakTopLevel: 0,
+    completed: 0,
+    waitsMs: [],
+    records: [],
+    activeByTag: {},
+    peakByTag: {},
+  };
 }
 
 /** Queue waits for turns tagged with `tag` (see {@link TurnSpec.tag}). */
@@ -137,15 +150,19 @@ export function runTurn(spec: TurnSpec): Promise<void> {
         spec.config.admission === "off" ? noopRelease : await acquireGlobalAdmissionSlot();
       try {
         const m = spec.metrics;
+        const tag = spec.tag ?? spec.agentId;
         const waitMs = Date.now() - enqueuedAt;
         m.waitsMs.push(waitMs);
-        m.records.push({ tag: spec.tag ?? spec.agentId, waitMs });
+        m.records.push({ tag, waitMs });
         m.topLevelActive += 1;
         m.peakTopLevel = Math.max(m.peakTopLevel, m.topLevelActive);
+        m.activeByTag[tag] = (m.activeByTag[tag] ?? 0) + 1;
+        m.peakByTag[tag] = Math.max(m.peakByTag[tag] ?? 0, m.activeByTag[tag]);
         await sleep(spec.workMs);
         if (spec.children?.length) {
           await Promise.all(spec.children.map((child) => runChild(spec, child)));
         }
+        m.activeByTag[tag] -= 1;
         m.topLevelActive -= 1;
         m.completed += 1;
       } finally {
@@ -157,6 +174,13 @@ export function runTurn(spec: TurnSpec): Promise<void> {
 
 /**
  * Run a subagent/nested child on the dedicated subagent lane.
+ *
+ * FIDELITY NOTE: this models only the subagent-lane + admission interaction.
+ * The real subagent path (subagent-spawn.ts -> run.ts) also acquires a child
+ * session lane before the subagent global lane; that step is NOT modeled here.
+ * It does not change the admission deadlock argument (the child still needs an
+ * admission slot the parent holds), but it means this is the admission shape,
+ * not the full nested acquisition order.
  *
  * SAFE / TODAY: children skip admission (they already run under the parent's
  * slot) -- deadlock-free.

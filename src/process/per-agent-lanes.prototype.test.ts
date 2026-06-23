@@ -4,9 +4,12 @@
 //   A1/A2 fail on the NAIVE approaches (additive overshoot / hold-and-wait
 //         deadlock) -- they prove we are fixing something real.
 //   B1/B2 pass on the SAFE design (cap held + cross-agent isolation; nesting
-//         completes without deadlock).
-//   C1/C2/C3 lock the three gaps Codex flagged (security derivation, cap
-//         wiring, bounded lane creation). C1/C3 are design-intent locks.
+//         completes without deadlock); B3 proves the per-agent bound directly.
+//   C1/C2/C3 are DESIGN-INTENT locks on the prototype's own helper + harness
+//         wiring. They do NOT prove production behavior: production still
+//         forwards request.lane into run.ts (run.ts:~634) and
+//         applyGatewayLaneConcurrency (server-lanes.ts) does NOT wire per-agent
+//         lanes. Closing those is the real-PR integration phase, not this slice.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   FOREGROUND_AGENT_LANE_PREFIX,
@@ -144,9 +147,56 @@ describe("per-agent lanes prototype", () => {
     expect(metrics.peakTopLevel).toBeLessThanOrEqual(G);
   });
 
-  it("C1 (security): the foreground lane derives only from the trusted agent id", () => {
-    // Design-intent lock: there is no `lane` parameter, so a client-supplied
-    // `lane` RPC field cannot create or select a `main:agent:*` lane.
+  it("B3 (safe): a single flooding agent is bounded to perAgentCap admission slots", async () => {
+    const metrics = createMetrics();
+    const G = 4;
+    const PER = 2; // per-agent cap BELOW the global cap -> the bound that matters
+    wireConfig(CONFIG_SAFE, {
+      agentIds: ["flood", "other"],
+      mainCap: G,
+      perAgentCap: PER,
+      globalCap: G,
+    });
+    const turns: TurnSpec[] = [];
+    // The flood agent hammers many distinct sessions at once...
+    for (let i = 0; i < 6; i += 1) {
+      turns.push(
+        turn(metrics, {
+          config: CONFIG_SAFE,
+          agentId: "flood",
+          sessionKey: `flood:s${i}`,
+          workMs: 50,
+          globalCap: G,
+          tag: "flood",
+        }),
+      );
+    }
+    // ...while a single other agent sends one turn.
+    turns.push(
+      turn(metrics, {
+        config: CONFIG_SAFE,
+        agentId: "other",
+        sessionKey: "other:s0",
+        workMs: 50,
+        globalCap: G,
+        tag: "other",
+      }),
+    );
+    await runScenario(turns, { timeoutMs: 2_000 });
+    // Because admission is acquired INSIDE the per-agent lane (cap 2), the flood
+    // agent can hold at most PER admission slots -- it cannot monopolize the
+    // global cap of 4. The other agent therefore still runs (no starvation).
+    expect(metrics.peakByTag.flood).toBeLessThanOrEqual(PER);
+    expect(metrics.peakByTag.other).toBe(1);
+    expect(metrics.peakTopLevel).toBeLessThanOrEqual(G);
+    expect(metrics.completed).toBe(turns.length);
+  });
+
+  it("C1 (design-intent): the foreground-lane HELPER is a pure function of its id arg", () => {
+    // This locks the helper's SHAPE only: it has no `lane` parameter, so it
+    // cannot be steered by a client `lane` field. It does NOT prove production
+    // feeds it only trusted ids -- run.ts still selects a lane from params.lane,
+    // which the gateway sets from request.lane. Closing that is integration work.
     expect(resolveForegroundAgentLane("agent-a", true)).toBe(
       `${FOREGROUND_AGENT_LANE_PREFIX}agent-a`,
     );
@@ -162,17 +212,19 @@ describe("per-agent lanes prototype", () => {
     );
   });
 
-  it("C2 (cap wiring): per-agent lanes are wired above the default of 1", () => {
+  it("C2 (design-intent): the prototype's wiring path raises per-agent lanes above the default of 1", () => {
+    // getLaneState creates lanes at maxConcurrent 1, so per-agent lanes MUST be
+    // wired explicitly or every agent runs worse than today. This proves the
+    // prototype's wireConfig does that. It does NOT prove production does:
+    // applyGatewayLaneConcurrency (server-lanes.ts) wires only cron/main/subagent.
     wireConfig(CONFIG_SAFE, { agentIds: AGENTS_3, mainCap: 4, perAgentCap: 4, globalCap: 4 });
     for (const agentId of AGENTS_3) {
       const lane = resolveForegroundAgentLane(agentId, true);
-      // Without explicit wiring these lanes would default to maxConcurrent 1,
-      // which is worse than today. Assert the configured cap stuck.
       expect(getCommandLaneSnapshot(lane).maxConcurrent).toBe(4);
     }
   });
 
-  it("C3 (bounded creation): driving K known agents creates exactly K per-agent lanes", async () => {
+  it("C3 (design-intent): driving K known agents through the harness creates exactly K per-agent lanes", async () => {
     const metrics = createMetrics();
     wireConfig(CONFIG_SAFE, { agentIds: AGENTS_3, mainCap: 4, perAgentCap: 2, globalCap: 4 });
     const turns: TurnSpec[] = AGENTS_3.map((agentId) =>
@@ -188,7 +240,9 @@ describe("per-agent lanes prototype", () => {
     const perAgentLanes = getCommandLaneSnapshots().filter((s) =>
       s.lane.startsWith(FOREGROUND_AGENT_LANE_PREFIX),
     );
-    // Exactly K=3, one per known agent. No unbounded growth from request input.
+    // Exactly K=3 because the harness only derives lanes from known ids. Bounded
+    // creation in PRODUCTION depends on lane derivation never being fed
+    // request-supplied ids -- which this prototype does not enforce end-to-end.
     expect(perAgentLanes).toHaveLength(AGENTS_3.length);
   });
 });
